@@ -256,7 +256,16 @@ class McpStdioProtocolTests(unittest.TestCase):
             lines = [json.loads(line) for line in proc.stdout.strip().splitlines()]
             self.assertEqual([l["id"] for l in lines], [1, 2, 3, 4, 5])
             tool_names = [t["name"] for t in lines[1]["result"]["tools"]]
-            self.assertEqual(tool_names, ["poe2_trade_search", "poe2_balance_calc", "poe2_trade_status"])
+            self.assertEqual(
+                tool_names,
+                [
+                    "poe2_trade_search",
+                    "poe2_balance_calc",
+                    "poe2_trade_status",
+                    "poe2_trade_lookup",
+                    "poe2_parse_item",
+                ],
+            )
             search_data = json.loads(lines[2]["result"]["content"][0]["text"])
             self.assertEqual(search_data["mode"], "links")
             self.assertFalse(search_data["listingsChecked"])
@@ -281,6 +290,178 @@ class CacheAndInstallerTests(unittest.TestCase):
             installed = dest / "poe2-trade"
             self.assertTrue((installed / "SKILL.md").exists())
             self.assertTrue((installed / "scripts" / "poe2_trade.py").exists())
+
+
+class ValuationEnhancementTests(unittest.TestCase):
+    def _seed_catalog(self, cache_dir: Path) -> None:
+        cat_dir = cache_dir / "catalog"
+        cat_dir.mkdir(parents=True, exist_ok=True)
+        now = time.time()
+        en_stats = {
+            "name": "en_stats",
+            "cachedAt": now,
+            "result": [
+                {
+                    "id": "explicit",
+                    "entries": [
+                        {"id": "explicit.stat_1310194496", "text": "#% increased Global Physical Damage"},
+                        {"id": "explicit.stat_218095694", "text": "#% increased damage with Shades"},
+                        {"id": "explicit.stat_4067062424", "text": "Adds # to # Cold damage to Attacks"},
+                    ],
+                }
+            ],
+        }
+        tw_stats = {
+            "name": "tw_stats",
+            "cachedAt": now,
+            "result": [
+                {
+                    "id": "explicit",
+                    "entries": [
+                        {"id": "explicit.stat_1310194496", "text": "增加 #% 全域物理傷害"},
+                        {"id": "explicit.stat_218095694", "text": "增加 #% 幽影所造成的傷害"},
+                    ],
+                }
+            ],
+        }
+        en_items = {
+            "name": "en_items",
+            "cachedAt": now,
+            "result": [
+                {
+                    "id": "accessory",
+                    "entries": [
+                        {"type": "Prospero's Coin"},
+                        {"type": "Double Belt"},
+                    ],
+                }
+            ],
+        }
+        tw_items = {
+            "name": "tw_items",
+            "cachedAt": now,
+            "result": [
+                {
+                    "id": "accessory",
+                    "entries": [
+                        {"type": "普洛斯彼羅之幣"},
+                    ],
+                }
+            ],
+        }
+        for name, data in (
+            ("en_stats", en_stats),
+            ("tw_stats", tw_stats),
+            ("en_items", en_items),
+            ("tw_items", tw_items),
+        ):
+            (cat_dir / f"{name}.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+    def test_lookup_joins_en_and_tw_stats_and_items(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._seed_catalog(Path(tmp))
+            with mock.patch.dict(os.environ, {"POE2_TRADE_CACHE_DIR": tmp}):
+                res = pt.lookup_catalog({"stat": "幽影", "item": "prospero", "lang": "both"})
+                self.assertEqual(len(res["stats"]), 1)
+                self.assertEqual(res["stats"][0]["id"], "explicit.stat_218095694")
+                self.assertEqual(res["stats"][0]["textEn"], "#% increased damage with Shades")
+                self.assertEqual(res["stats"][0]["textTw"], "增加 #% 幽影所造成的傷害")
+                self.assertEqual(res["itemsEn"][0]["baseType"], "Prospero's Coin")
+
+    def test_parse_tw_and_en_clipboard_items_with_3_tier_ladder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._seed_catalog(Path(tmp))
+            with mock.patch.dict(os.environ, {"POE2_TRADE_CACHE_DIR": tmp}):
+                tw_clipboard = (
+                    "物品類別: 硬幣\n"
+                    "稀有度: 魔法\n"
+                    "虛空之握普洛斯彼羅之幣\n"
+                    "--------\n"
+                    "物品等級: 81\n"
+                    "--------\n"
+                    "增加27(18-30)%全域物理傷害\n"
+                    "增加60(40-60)%幽影所造成的傷害\n"
+                    "--------\n"
+                    "已汙染\n"
+                )
+                out = pt.parse_clipboard_item({"text": tw_clipboard, "baseType": "Prospero's Coin"})
+                parsed = out["parsed"]
+                self.assertEqual(parsed["rarity"], "magic")
+                self.assertEqual(parsed["ilvl"], 81)
+                self.assertTrue(parsed["corrupted"])
+                self.assertEqual([m["statId"] for m in parsed["mods"]], ["explicit.stat_1310194496", "explicit.stat_218095694"])
+                self.assertEqual([m["avgValue"] for m in parsed["mods"]], [27, 60])
+                searches = out["suggestedPriceCheck"]["searches"]
+                self.assertEqual(len(searches), 3)
+                # Loose (-20%): 27*0.8=21, 60*0.8=48; Tight (-3%): 27*0.97=26, 60*0.97=58
+                self.assertEqual(searches[0]["stats"][0]["min"], 21)
+                self.assertEqual(searches[0]["stats"][1]["min"], 48)
+                self.assertEqual(searches[2]["stats"][0]["min"], 26)
+                self.assertEqual(searches[2]["stats"][1]["min"], 58)
+                self.assertNotIn("ilvl", searches[0])
+
+                en_clipboard = (
+                    "Item Class: Rings\n"
+                    "Rarity: Rare\n"
+                    "Miracle Hold\n"
+                    "Sapphire Ring\n"
+                    "--------\n"
+                    "Item Level: 76\n"
+                    "--------\n"
+                    "Adds 14 to 22 Cold damage to Attacks\n"
+                )
+                en_out = pt.parse_clipboard_item({"text": en_clipboard})
+                self.assertEqual(en_out["parsed"]["baseType"], "Sapphire Ring")
+                self.assertEqual(en_out["parsed"]["mods"][0]["statId"], "explicit.stat_4067062424")
+                self.assertEqual(en_out["parsed"]["mods"][0]["avgValue"], 18.0)
+
+    def test_price_summary_and_age_hours(self):
+        now = 1797588000.0  # 2026-12-18T10:00:00Z
+        items = [
+            {"chaosEquivalent": 20.0, "ageHours": pt.parse_iso_age_hours("2026-12-18T06:00:00Z", now=now)},
+            {"chaosEquivalent": 40.0, "ageHours": pt.parse_iso_age_hours("2026-12-17T22:00:00Z", now=now)},
+            {"chaosEquivalent": 80.0, "ageHours": pt.parse_iso_age_hours("2026-12-15T00:00:00Z", now=now)},
+            {"chaosEquivalent": 120.0, "ageHours": pt.parse_iso_age_hours("2026-12-14T00:00:00Z", now=now)},
+        ]
+        self.assertEqual(items[0]["ageHours"], 4.0)
+        summary = pt.summarize_prices(items, chaos_per_divine=20.0)
+        self.assertEqual(summary["minChaos"], 20.0)
+        self.assertEqual(summary["medianChaos"], 60.0)
+        self.assertEqual(summary["minDivine"], 1.0)
+        self.assertEqual(summary["medianDivine"], 3.0)
+        self.assertEqual(summary["freshCount24h"], 2)
+        self.assertEqual(summary["staleCount72h"], 2)
+
+    def test_live_mode_blocks_weight_group_before_network(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"POE2_TRADE_CACHE_DIR": tmp}):
+                with mock.patch("urllib.request.urlopen") as m_open:
+                    out = pt.run_trade_search(
+                        {
+                            "mode": "live",
+                            "includeRates": False,
+                            "searches": [
+                                {
+                                    "label": "weighted",
+                                    "baseType": "Prospero's Coin",
+                                    "statGroups": [
+                                        {
+                                            "type": "weight",
+                                            "min": 80,
+                                            "filters": [
+                                                {"stat": "explicit.stat_1310194496", "weight": 1},
+                                                {"stat": "explicit.stat_218095694", "weight": 1},
+                                            ],
+                                        }
+                                    ],
+                                }
+                            ],
+                        }
+                    )
+                    m_open.assert_not_called()
+                    self.assertFalse(out["listingsChecked"])
+                    self.assertIn("weight", out["searches"][0]["error"])
+                    self.assertIn("https://pathofexile2.com/trade/search/poe2/", out["searches"][0]["url"])
 
 
 if __name__ == "__main__":

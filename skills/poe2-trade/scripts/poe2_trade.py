@@ -22,6 +22,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -43,6 +44,7 @@ MIN_CACHE_TTL_SEC = 60
 MAX_CACHE_TTL_SEC = 3600
 DEFAULT_CACHE_TTL_SEC = 600
 CURRENCY_CACHE_TTL_SEC = 1800
+CATALOG_CACHE_TTL_SEC = 72 * 3600
 MIN_GGG_SPACING_SEC = 1.5
 MAX_PREFLIGHT_WAIT_SEC = 6.0
 DEFAULT_COOLDOWN_ON_429_SEC = 60
@@ -929,7 +931,74 @@ def ggg_http_json(
         raise RuntimeError(f"GGG trade API HTTP {exc.code}: {body}") from exc
 
 
-def summarize_listing(entry: dict[str, Any], chaos_rates: dict[str, float] | None) -> dict[str, Any]:
+def parse_iso_age_hours(indexed: str | None, now: float | None = None) -> float | None:
+    if not indexed or not isinstance(indexed, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(indexed.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        ref = time.time() if now is None else now
+        return round(max(0.0, (ref - dt.timestamp()) / 3600.0), 1)
+    except ValueError:
+        return None
+
+
+def _percentile(sorted_vals: list[float], p: float) -> float:
+    if not sorted_vals:
+        return 0.0
+    if len(sorted_vals) == 1:
+        return sorted_vals[0]
+    idx = (len(sorted_vals) - 1) * p
+    lo = math.floor(idx)
+    hi = math.ceil(idx)
+    if lo == hi:
+        return sorted_vals[lo]
+    return sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * (idx - lo)
+
+
+def summarize_prices(items: list[dict[str, Any]], chaos_per_divine: float | None) -> dict[str, Any]:
+    chaos_vals = sorted(
+        float(it["chaosEquivalent"])
+        for it in items
+        if isinstance(it.get("chaosEquivalent"), (int, float)) and not math.isnan(it["chaosEquivalent"])
+    )
+    ages = [float(it["ageHours"]) for it in items if isinstance(it.get("ageHours"), (int, float))]
+    summary: dict[str, Any] = {
+        "sampleSize": len(items),
+        "pricedCount": len(chaos_vals),
+        "unpricedCount": len(items) - len(chaos_vals),
+        "freshCount24h": sum(1 for a in ages if a <= 24.0),
+        "staleCount72h": sum(1 for a in ages if a >= 72.0),
+    }
+    if chaos_vals:
+        c_min = round(chaos_vals[0], 1)
+        c_p25 = round(_percentile(chaos_vals, 0.25), 1)
+        c_med = round(_percentile(chaos_vals, 0.50), 1)
+        c_p75 = round(_percentile(chaos_vals, 0.75), 1)
+        c_max = round(chaos_vals[-1], 1)
+        summary.update(
+            {
+                "minChaos": c_min,
+                "p25Chaos": c_p25,
+                "medianChaos": c_med,
+                "p75Chaos": c_p75,
+                "maxChaos": c_max,
+            }
+        )
+        if isinstance(chaos_per_divine, (int, float)) and chaos_per_divine > 0:
+            div = float(chaos_per_divine)
+            summary.update(
+                {
+                    "minDivine": round(c_min / div, 2),
+                    "medianDivine": round(c_med / div, 2),
+                    "p75Divine": round(c_p75 / div, 2),
+                }
+            )
+    return summary
+
+
+def summarize_listing(entry: dict[str, Any], chaos_rates: dict[str, float] | None, now: float | None = None) -> dict[str, Any]:
     listing = entry.get("listing") or {}
     item = entry.get("item") or {}
     price = listing.get("price") or {}
@@ -963,6 +1032,7 @@ def summarize_listing(entry: dict[str, Any], chaos_rates: dict[str, float] | Non
             else:
                 mods.append(f"[{key.replace('Mods', '')}] {clean_mod_text(str(m))}")
 
+    indexed = listing.get("indexed")
     return {
         "name": item.get("name") or "",
         "base": item.get("baseType") or item.get("typeLine") or "",
@@ -972,7 +1042,8 @@ def summarize_listing(entry: dict[str, Any], chaos_rates: dict[str, float] | Non
         "sockets": len(item.get("sockets") or []),
         "price": f"{amount} {currency}" if amount is not None and currency else "unpriced",
         "chaosEquivalent": chaos_eq,
-        "indexed": listing.get("indexed"),
+        "indexed": indexed,
+        "ageHours": parse_iso_age_hours(indexed, now=now),
         "method": listing.get("method"),
         "requirements": reqs,
         "properties": props,
@@ -1055,6 +1126,21 @@ def run_trade_search(arguments: dict[str, Any]) -> dict[str, Any]:
 
     for s, query, sort_obj, offline_url in built:
         label = s.get("label")
+        if any(g.get("type") == "weight" for g in query.get("stats", [])):
+            results_out.append(
+                {
+                    "label": label,
+                    "url": offline_url,
+                    "listingsChecked": False,
+                    "cached": False,
+                    "error": (
+                        "Unauthenticated GGG trade2 live API rejects 'weight' stat groups ('Query is too complex'). "
+                        "Use the prefilled official URL while logged in, or replace 'weight' with 2-3 tiered 'and' searches in live mode."
+                    ),
+                }
+            )
+            continue
+
         cache_key = json.dumps(
             {"league": league, "query": query, "sort": sort_obj, "fetchLimit": fetch_limit},
             sort_keys=True,
@@ -1066,6 +1152,18 @@ def run_trade_search(arguments: dict[str, Any]) -> dict[str, Any]:
             entry = dict(cached)
             entry["label"] = label
             entry["cached"] = True
+            # Refresh ageHours relative to current time on cache hit
+            now_ts = time.time()
+            if isinstance(entry.get("items"), list):
+                refreshed_items = []
+                for it in entry["items"]:
+                    it_copy = dict(it)
+                    it_copy["ageHours"] = parse_iso_age_hours(it_copy.get("indexed"), now=now_ts)
+                    refreshed_items.append(it_copy)
+                entry["items"] = refreshed_items
+                entry["priceSummary"] = summarize_prices(
+                    refreshed_items, rate_info.get("chaosPerDivine") if rate_info else None
+                )
             results_out.append(entry)
             continue
 
@@ -1095,6 +1193,7 @@ def run_trade_search(arguments: dict[str, Any]) -> dict[str, Any]:
             live_url = f"https://pathofexile2.com/trade/search/poe2/{league_enc}/{qid}" if qid else offline_url
             ids = (search_res.get("result") or [])[:fetch_limit]
             items: list[dict[str, Any]] = []
+            now_ts = time.time()
             if ids:
                 id_param = ",".join(ids)
                 fetch_res = ggg_http_json(
@@ -1102,7 +1201,7 @@ def run_trade_search(arguments: dict[str, Any]) -> dict[str, Any]:
                     policy="fetch",
                     limiter=limiter,
                 )
-                items = [summarize_listing(ent, chaos_rates) for ent in fetch_res.get("result", [])]
+                items = [summarize_listing(ent, chaos_rates, now=now_ts) for ent in fetch_res.get("result", [])]
                 if chaos_rates and sort_obj == {"price": "asc"}:
                     items.sort(key=lambda x: x["chaosEquivalent"] if x["chaosEquivalent"] is not None else float("inf"))
 
@@ -1111,9 +1210,10 @@ def run_trade_search(arguments: dict[str, Any]) -> dict[str, Any]:
                 "url": live_url,
                 "listingsChecked": True,
                 "cached": False,
-                "checkedAtUtc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "checkedAtUtc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_ts)),
                 "total": search_res.get("total", 0),
                 "fetched": len(items),
+                "priceSummary": summarize_prices(items, rate_info.get("chaosPerDivine") if rate_info else None),
                 "items": items,
             }
             cache.put_query(cache_key, payload)
@@ -1285,6 +1385,544 @@ def calculate_balance(arguments: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+CATALOG_URLS: dict[str, str] = {
+    "en_stats": "https://www.pathofexile.com/api/trade2/data/stats",
+    "en_items": "https://www.pathofexile.com/api/trade2/data/items",
+    "tw_stats": "https://pathofexile.tw/api/trade2/data/stats",
+    "tw_items": "https://pathofexile.tw/api/trade2/data/items",
+}
+
+DOMAIN_PRIORITY: dict[str, int] = {
+    "explicit": 0,
+    "pseudo": 1,
+    "implicit": 2,
+    "fractured": 3,
+    "desecrated": 4,
+    "crafted": 5,
+    "enchant": 6,
+    "rune": 7,
+}
+
+ITEM_CLASS_TO_CATEGORY: dict[str, str] = {
+    "rings": "ring",
+    "belts": "belt",
+    "amulets": "amulet",
+    "boots": "boots",
+    "gloves": "gloves",
+    "helmets": "helmet",
+    "body armours": "body_armour",
+    "shields": "shield",
+    "two hand swords": "two_hand_sword",
+    "one hand swords": "one_hand_sword",
+    "jewels": "jewel",
+    "charms": "charm",
+    "戒指": "ring",
+    "腰帶": "belt",
+    "項鍊": "amulet",
+    "鞋子": "boots",
+    "手套": "gloves",
+    "頭部": "helmet",
+    "胸甲": "body_armour",
+    "盾": "shield",
+    "雙手劍": "two_hand_sword",
+    "單手劍": "one_hand_sword",
+    "珠寶": "jewel",
+    "護符": "charm",
+}
+
+RARITY_MAP: dict[str, str] = {
+    "normal": "normal",
+    "magic": "magic",
+    "rare": "rare",
+    "unique": "unique",
+    "普通": "normal",
+    "魔法": "magic",
+    "稀有": "rare",
+    "傳奇": "unique",
+}
+
+MOD_TAG_DOMAIN_MAP: dict[str, str] = {
+    "implicit": "implicit",
+    "fractured": "fractured",
+    "desecrated": "desecrated",
+    "crafted": "crafted",
+    "enchant": "enchant",
+    "rune": "rune",
+    "augmented": "rune",
+    "固定": "implicit",
+    "破裂": "fractured",
+    "褻瀆": "desecrated",
+    "工藝": "crafted",
+    "附魔": "enchant",
+    "符文": "rune",
+}
+
+ALT_RANGE_RE = re.compile(r"\(\s*[-+]?\d+(?:\.\d+)?\s*[-–—]\s*[-+]?\d+(?:\.\d+)?\s*\)")
+MOD_NUM_RE = re.compile(r"[-+]?\d+(?:\.\d+)?")
+MOD_TRAILING_TAG_RE = re.compile(r"\s*\(([^()]+)\)\s*$")
+
+
+def has_non_ascii(text: str) -> bool:
+    return any(ord(ch) > 127 for ch in text)
+
+
+def normalize_mod_template(text: str) -> str:
+    """Convert a concrete mod line or official template into a canonical matching key."""
+    cleaned = clean_mod_text(text)
+    cleaned = ALT_RANGE_RE.sub("", cleaned)
+    cleaned = MOD_NUM_RE.sub("#", cleaned)
+    # Remove +/- immediately before # (e.g., '+#%' vs '#%') and collapse whitespace
+    cleaned = re.sub(r"[+\-]\s*#", "#", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip().lower()
+    # For CJK text, remove spaces around punctuation/# so '增加 #% 幽影' matches '增加#%幽影'
+    if has_non_ascii(cleaned):
+        cleaned = re.sub(r"\s+", "", cleaned)
+    return cleaned
+
+
+class CatalogCache:
+    """72-hour local disk cache for GGG official static trade2 stats and items catalogs."""
+
+    def __init__(self, cache_dir: Path):
+        self.catalog_dir = cache_dir / "catalog"
+
+    def _path(self, name: str) -> Path:
+        return self.catalog_dir / f"{name}.json"
+
+    def get(self, name: str, refresh: bool = False) -> dict[str, Any]:
+        if name not in CATALOG_URLS:
+            raise ValueError(f"Unknown catalog: {name}")
+        path = self._path(name)
+        now = time.time()
+        if not refresh and path.exists():
+            try:
+                cached = json.loads(path.read_text(encoding="utf-8"))
+                if now - float(cached.get("cachedAt", 0)) <= CATALOG_CACHE_TTL_SEC and "result" in cached:
+                    return cached
+            except (OSError, ValueError):
+                pass
+
+        req = urllib.request.Request(
+            CATALOG_URLS[name],
+            headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                raw = json.loads(resp.read().decode("utf-8"))
+        except Exception as exc:
+            # Graceful fallback to stale cache if offline
+            if path.exists():
+                try:
+                    cached = json.loads(path.read_text(encoding="utf-8"))
+                    if "result" in cached:
+                        cached["stale"] = True
+                        return cached
+                except (OSError, ValueError):
+                    pass
+            raise RuntimeError(f"Failed to fetch catalog '{name}': {exc}") from exc
+
+        record = {
+            "name": name,
+            "cachedAt": now,
+            "fetchedAtUtc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+            "result": raw.get("result", []),
+        }
+        self.catalog_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            tmp_fd, tmp_name = tempfile.mkstemp(dir=str(self.catalog_dir), prefix=f".{name}-", suffix=".tmp")
+            with os.fdopen(tmp_fd, "w", encoding="utf-8") as fp:
+                json.dump(record, fp, ensure_ascii=False)
+            os.replace(tmp_name, path)
+        except OSError:
+            pass
+        return record
+
+    def list_cached_names(self) -> list[str]:
+        if not self.catalog_dir.exists():
+            return []
+        return sorted(p.stem for p in self.catalog_dir.glob("*.json"))
+
+
+def lookup_catalog(arguments: dict[str, Any]) -> dict[str, Any]:
+    """Search official GGG trade2 stats and items catalogs (72h local cache, 0 trade search quota)."""
+    if not isinstance(arguments, dict):
+        raise ValueError("lookup input must be an object.")
+    stat_q = str(arguments.get("stat") or "").strip()
+    item_q = str(arguments.get("item") or "").strip()
+    if not stat_q and not item_q:
+        raise ValueError("Provide at least 'stat' or 'item' search text.")
+
+    domain_filter = str(arguments.get("domain") or "").strip().lower()
+    lang = str(arguments.get("lang") or "auto").strip().lower()
+    if lang not in ("auto", "en", "tw", "both"):
+        raise ValueError("lang must be 'auto', 'en', 'tw', or 'both'.")
+    limit = int(assert_finite_number(arguments.get("limit", 15), "limit"))
+    limit = max(1, min(50, limit))
+    refresh = bool(arguments.get("refresh", False))
+
+    need_tw = lang in ("tw", "both") or has_non_ascii(stat_q) or has_non_ascii(item_q)
+    catalog = CatalogCache(get_cache_dir())
+    out: dict[str, Any] = {}
+
+    if stat_q:
+        en_stats = catalog.get("en_stats", refresh=refresh)
+        tw_by_id: dict[str, str] = {}
+        if need_tw:
+            try:
+                tw_stats = catalog.get("tw_stats", refresh=refresh)
+                for g in tw_stats.get("result", []):
+                    for e in g.get("entries", []):
+                        if e.get("id") and e.get("text"):
+                            tw_by_id[e["id"]] = str(e["text"])
+            except Exception as exc:
+                out["twStatsWarning"] = str(exc)
+
+        alias_by_id = {v: k for k, v in STAT_ALIASES.items()}
+        tokens = [t for t in re.split(r"\s+", stat_q.lower()) if t]
+        scored: list[tuple[tuple[int, int, int], dict[str, Any]]] = []
+        for g in en_stats.get("result", []):
+            dom = str(g.get("id") or g.get("label") or "").lower()
+            if domain_filter and dom != domain_filter:
+                continue
+            for e in g.get("entries", []):
+                eid = str(e.get("id") or "")
+                txt_en = str(e.get("text") or "")
+                txt_tw = tw_by_id.get(eid, "")
+                alias = alias_by_id.get(eid, "")
+                hay = f"{txt_en} {txt_tw} {eid} {alias}".lower()
+                if all(tok in hay for tok in tokens):
+                    q_low = stat_q.lower()
+                    exact_rank = 0 if (q_low == txt_en.lower() or q_low == txt_tw.lower() or q_low == eid.lower() or q_low == alias.lower()) else 1
+                    dom_rank = DOMAIN_PRIORITY.get(dom, 99)
+                    row: dict[str, Any] = {
+                        "id": eid,
+                        "domain": dom,
+                        "textEn": txt_en,
+                    }
+                    if txt_tw:
+                        row["textTw"] = txt_tw
+                    if alias:
+                        row["alias"] = alias
+                    scored.append(((exact_rank, dom_rank, len(txt_en)), row))
+        scored.sort(key=lambda x: x[0])
+        out["stats"] = [r for _, r in scored[:limit]]
+        out["statsTotalMatched"] = len(scored)
+
+    if item_q:
+        en_items = catalog.get("en_items", refresh=refresh)
+        tokens = [t for t in re.split(r"\s+", item_q.lower()) if t]
+
+        def search_items(cat_data: dict[str, Any]) -> list[dict[str, Any]]:
+            hits: list[tuple[tuple[int, int], dict[str, Any]]] = []
+            for g in cat_data.get("result", []):
+                cat_id = str(g.get("id") or "")
+                for e in g.get("entries", []):
+                    btype = str(e.get("type") or "")
+                    uname = str(e.get("name") or "")
+                    txt = str(e.get("text") or btype)
+                    hay = f"{uname} {btype} {txt}".lower()
+                    if all(tok in hay for tok in tokens):
+                        q_low = item_q.lower()
+                        exact_rank = 0 if (q_low == btype.lower() or q_low == uname.lower() or q_low == txt.lower()) else 1
+                        is_unique = bool((e.get("flags") or {}).get("unique", False))
+                        row: dict[str, Any] = {
+                            "group": cat_id,
+                            "baseType": btype,
+                            "text": txt,
+                            "unique": is_unique,
+                        }
+                        if uname:
+                            row["uniqueName"] = uname
+                        hits.append(((exact_rank, len(txt)), row))
+            hits.sort(key=lambda x: x[0])
+            return [r for _, r in hits[:limit]]
+
+        out["itemsEn"] = search_items(en_items)
+        if need_tw:
+            try:
+                tw_items = catalog.get("tw_items", refresh=refresh)
+                out["itemsTw"] = search_items(tw_items)
+            except Exception as exc:
+                out["twItemsWarning"] = str(exc)
+
+    return out
+
+
+def _build_template_index(
+    en_stats: dict[str, Any], tw_stats: dict[str, Any] | None
+) -> dict[tuple[str, str], list[dict[str, str]]]:
+    """Map (domain, normalized_template) -> list of stat entries."""
+    tw_by_id: dict[str, str] = {}
+    if tw_stats:
+        for g in tw_stats.get("result", []):
+            for e in g.get("entries", []):
+                if e.get("id") and e.get("text"):
+                    tw_by_id[str(e["id"])] = str(e["text"])
+
+    index: dict[tuple[str, str], list[dict[str, str]]] = {}
+    for g in en_stats.get("result", []):
+        dom = str(g.get("id") or "").lower()
+        for e in g.get("entries", []):
+            eid = str(e.get("id") or "")
+            txt_en = str(e.get("text") or "")
+            txt_tw = tw_by_id.get(eid, "")
+            entry = {"id": eid, "domain": dom, "textEn": txt_en, "textTw": txt_tw}
+            if txt_en:
+                key_en = (dom, normalize_mod_template(txt_en))
+                index.setdefault(key_en, []).append(entry)
+            if txt_tw:
+                key_tw = (dom, normalize_mod_template(txt_tw))
+                index.setdefault(key_tw, []).append(entry)
+    return index
+
+
+def _scale_stat_min(val: float, factor: float) -> int | float:
+    if val <= 0:
+        return val
+    scaled = val * factor
+    if float(val).is_integer():
+        return max(1, math.floor(scaled))
+    return round(scaled, 1)
+
+
+def parse_clipboard_item(arguments: dict[str, Any]) -> dict[str, Any]:
+    """Parse PoE2 Ctrl+C item text (EN or TW) into official stat IDs and 3-tier price-check queries."""
+    if not isinstance(arguments, dict):
+        raise ValueError("parse input must be an object.")
+    raw_text = str(arguments.get("text") or "").strip()
+    if not raw_text:
+        raise ValueError("Provide non-empty PoE2 item 'text'.")
+
+    league = str(arguments.get("league") or "").strip() or DEFAULT_LEAGUE
+    override_base = str(arguments.get("baseType") or "").strip()
+    override_cat = str(arguments.get("category") or "").strip()
+    refresh = bool(arguments.get("refresh", False))
+
+    text_is_tw = has_non_ascii(raw_text)
+    catalog = CatalogCache(get_cache_dir())
+    en_stats = catalog.get("en_stats", refresh=refresh)
+    tw_stats = None
+    if text_is_tw:
+        try:
+            tw_stats = catalog.get("tw_stats", refresh=refresh)
+        except Exception:
+            tw_stats = None
+    tmpl_index = _build_template_index(en_stats, tw_stats)
+
+    blocks = [
+        [ln.strip() for ln in blk.splitlines() if ln.strip()]
+        for blk in re.split(r"(?m)^\s*-{4,}\s*$", raw_text)
+    ]
+    blocks = [b for b in blocks if b]
+
+    item_class = ""
+    rarity = ""
+    name = ""
+    base_type = ""
+    ilvl: int | None = None
+    corrupted = False
+    mirrored = False
+    mod_candidates: list[tuple[str, str]] = []
+
+    skip_prefixes = (
+        "item class:",
+        "物品類別:",
+        "rarity:",
+        "稀有度:",
+        "item level:",
+        "物品等級:",
+        "requirements:",
+        "需求:",
+        "level:",
+        "等級:",
+        "str:",
+        "dex:",
+        "int:",
+        "力量:",
+        "敏捷:",
+        "智慧:",
+        "quality:",
+        "品質:",
+        "sockets:",
+        "插槽:",
+        "armour:",
+        "evasion",
+        "energy shield:",
+        "护甲:",
+        "護甲:",
+        "閃避",
+        "能量護盾:",
+        "physical damage:",
+        "elemental damage:",
+        "critical",
+        "attacks per second:",
+        "weapon range:",
+        "note:",
+        "備註:",
+        "limited to:",
+        "限制:",
+        "place into",
+        "右鍵",
+        "可鑲嵌",
+        "stack size:",
+        "堆疊數量:",
+        "charm slots:",
+        "護符欄位:",
+    )
+
+    for b_idx, lines in enumerate(blocks):
+        if b_idx == 0:
+            header_names: list[str] = []
+            for ln in lines:
+                low = ln.lower()
+                if low.startswith("item class:") or ln.startswith("物品類別:"):
+                    item_class = ln.split(":", 1)[1].strip()
+                elif low.startswith("rarity:") or ln.startswith("稀有度:"):
+                    r_raw = ln.split(":", 1)[1].strip().lower()
+                    rarity = RARITY_MAP.get(r_raw, r_raw)
+                else:
+                    header_names.append(ln)
+            if len(header_names) >= 2:
+                name = header_names[0]
+                base_type = header_names[1]
+            elif len(header_names) == 1:
+                base_type = header_names[0]
+            continue
+
+        # Skip pure requirements/flavor/status blocks
+        first_low = lines[0].lower()
+        if first_low.startswith("requirements:") or lines[0].startswith("需求:"):
+            continue
+
+        for ln in lines:
+            low = ln.lower()
+            if low in ("corrupted", "已汙染", "已污染"):
+                corrupted = True
+                continue
+            if low in ("mirrored", "已複製", "已复制"):
+                mirrored = True
+                continue
+            if low in ("unidentified", "未鑑定", "未鉴定"):
+                continue
+            m_ilvl = re.match(r"^(?:item level|物品等級|物品等级)\s*[:：]\s*(\d+)", ln, re.IGNORECASE)
+            if m_ilvl:
+                ilvl = int(m_ilvl.group(1))
+                continue
+            if any(low.startswith(p) or ln.startswith(p) for p in skip_prefixes):
+                continue
+
+            domain = "explicit"
+            body = ln
+            m_tag = MOD_TRAILING_TAG_RE.search(body)
+            if m_tag:
+                tag_key = m_tag.group(1).strip().lower()
+                if tag_key in MOD_TAG_DOMAIN_MAP:
+                    domain = MOD_TAG_DOMAIN_MAP[tag_key]
+                    body = body[: m_tag.start()].strip()
+            mod_candidates.append((domain, body))
+
+    parsed_mods: list[dict[str, Any]] = []
+    unmatched_mods: list[str] = []
+
+    for dom, raw_mod in mod_candidates:
+        no_range = ALT_RANGE_RE.sub("", raw_mod)
+        nums = [float(x) if "." in x else int(x) for x in MOD_NUM_RE.findall(no_range)]
+        key = normalize_mod_template(raw_mod)
+        hits = tmpl_index.get((dom, key))
+        if not hits and dom == "explicit":
+            # Also try implicit / desecrated / fractured fallback if clipboard omitted tag
+            for alt_dom in ("desecrated", "fractured", "implicit", "crafted"):
+                hits = tmpl_index.get((alt_dom, key))
+                if hits:
+                    break
+        if hits:
+            best = hits[0]
+            avg_val = round(sum(nums) / len(nums), 2) if nums else None
+            entry: dict[str, Any] = {
+                "raw": raw_mod,
+                "statId": best["id"],
+                "domain": best["domain"],
+                "textEn": best["textEn"],
+                "values": nums,
+                "avgValue": avg_val,
+            }
+            if best.get("textTw"):
+                entry["textTw"] = best["textTw"]
+            parsed_mods.append(entry)
+        else:
+            unmatched_mods.append(raw_mod)
+
+    # Determine category / baseType for international server query
+    effective_category = override_cat or ITEM_CLASS_TO_CATEGORY.get(item_class.lower(), "") or ITEM_CLASS_TO_CATEGORY.get(item_class, "")
+    effective_base = override_base or (base_type if base_type and not has_non_ascii(base_type) else "")
+    effective_unique = name if (rarity == "unique" and name and not has_non_ascii(name)) else ""
+
+    # Build 3-tier price-check queries (Loose -20%, Mid -10%, Tight -3%/exact), strictly `and` groups (no weight!)
+    tier_specs = [
+        ("Tier 1 - Loose (-20% rolls)", 0.80),
+        ("Tier 2 - Mid (-10% rolls)", 0.90),
+        ("Tier 3 - Tight (near-exact)", 0.97),
+    ]
+    numeric_mods = [m for m in parsed_mods if m.get("avgValue") is not None and m["domain"] in ("explicit", "fractured", "desecrated", "implicit")]
+    searches: list[dict[str, Any]] = []
+    for label, factor in tier_specs:
+        s_obj: dict[str, Any] = {"label": label}
+        if effective_unique:
+            s_obj["uniqueName"] = effective_unique
+        elif effective_base:
+            s_obj["baseType"] = effective_base
+        elif effective_category:
+            s_obj["category"] = effective_category
+        if rarity == "unique":
+            s_obj["rarity"] = "unique"
+        elif rarity in ("rare", "magic") and not effective_base:
+            s_obj["rarity"] = rarity
+        # Never lock ilvl on already-corrupted items (avoids over-filtering like PoE Overlay II)
+        stats_list = []
+        for m in numeric_mods:
+            min_v = _scale_stat_min(float(m["avgValue"]), factor)
+            st_entry: dict[str, Any] = {"stat": m["statId"], "min": min_v}
+            if m["domain"] in VARIANT_DOMAINS:
+                st_entry["includeVariants"] = False
+            stats_list.append(st_entry)
+        if stats_list:
+            s_obj["stats"] = stats_list
+        searches.append(s_obj)
+
+    suggested_payload = {
+        "league": league,
+        "mode": "live",
+        "fetchLimit": 10,
+        "searches": searches,
+    }
+    preview_links = [
+        {"label": s["label"], "url": encode_trade_url(league, build_trade_query(s))}
+        for s in searches
+    ]
+
+    result: dict[str, Any] = {
+        "parsed": {
+            "itemClass": item_class,
+            "rarity": rarity,
+            "name": name,
+            "baseType": base_type,
+            "ilvl": ilvl,
+            "corrupted": corrupted,
+            "mirrored": mirrored,
+            "mods": parsed_mods,
+            "unmatchedMods": unmatched_mods,
+        },
+        "suggestedPriceCheck": suggested_payload,
+        "offlinePreviewLinks": preview_links,
+    }
+    if text_is_tw and not effective_base and not effective_unique:
+        result["note"] = (
+            "Detected non-ASCII base/unique name; pass --base-type '<English Base>' (find via `lookup --item`) "
+            "for exact International-server base matching."
+        )
+    return result
+
+
 def get_tool_status(arguments: dict[str, Any] | None = None) -> dict[str, Any]:
     args = arguments or {}
     league = str(args.get("league") or "").strip() or DEFAULT_LEAGUE
@@ -1292,10 +1930,12 @@ def get_tool_status(arguments: dict[str, Any] | None = None) -> dict[str, Any]:
     cache_dir = get_cache_dir()
     limiter = RateLimiter(cache_dir)
     cache = DiskCache(cache_dir)
+    catalog = CatalogCache(cache_dir)
     rates = cache.get_currency_rates(league, refresh=refresh_rates) if refresh_rates or cache.currency_path.exists() else None
     return {
         "cacheDir": str(cache_dir),
         "cachedQueryCount": cache.count_cached_queries(),
+        "cachedCatalogs": catalog.list_cached_names(),
         "rateLimit": limiter.get_status(),
         "currencyRates": rates,
     }
@@ -1507,7 +2147,7 @@ MCP_TOOLS = [
         "name": "poe2_trade_status",
         "description": (
             "Inspect local GGG rate-limit window budgets, active cooldown timers, query cache count, "
-            "and cached poe.ninja currency rates (0 GGG requests)."
+            "cached static catalogs, and cached poe.ninja currency rates (0 GGG requests)."
         ),
         "inputSchema": {
             "type": "object",
@@ -1515,6 +2155,44 @@ MCP_TOOLS = [
             "properties": {
                 "league": {"type": "string"},
                 "refreshRates": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
+        "name": "poe2_trade_lookup",
+        "description": (
+            "Search cached official PoE2 trade2 stat IDs and item base/unique names (EN + TW joined by exact stat ID, "
+            "72h disk cache, 0 trade search rate-limit quota)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "stat": {"type": "string", "description": "Stat keyword in English or Traditional Chinese."},
+                "item": {"type": "string", "description": "Item base or unique name keyword."},
+                "domain": {"type": "string", "description": "Optional stat domain filter (explicit, pseudo, implicit, fractured, desecrated)."},
+                "lang": {"type": "string", "enum": ["auto", "en", "tw", "both"], "default": "auto"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 15},
+                "refresh": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
+        "name": "poe2_parse_item",
+        "description": (
+            "Parse PoE2 Ctrl+C clipboard item text (English or Traditional Chinese, including Alt-inspect ranges) "
+            "into official stat IDs and ready-to-run 3-tier price-check queries."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["text"],
+            "properties": {
+                "text": {"type": "string", "description": "Raw item text copied from PoE2 (Ctrl+C)."},
+                "league": {"type": "string"},
+                "baseType": {"type": "string", "description": "Optional English baseType override for TW clipboard text."},
+                "category": {"type": "string", "description": "Optional category override."},
+                "refresh": {"type": "boolean", "default": False},
             },
         },
     },
@@ -1528,6 +2206,10 @@ def dispatch_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         return calculate_balance(arguments)
     if name == "poe2_trade_status":
         return get_tool_status(arguments)
+    if name == "poe2_trade_lookup":
+        return lookup_catalog(arguments)
+    if name == "poe2_parse_item":
+        return parse_clipboard_item(arguments)
     raise ValueError(f"Unknown tool: {name}")
 
 
@@ -1628,11 +2310,21 @@ def main(argv: list[str] | None = None) -> int:
         "command",
         nargs="?",
         default="search",
-        choices=("search", "balance", "status"),
+        choices=("search", "balance", "status", "lookup", "parse"),
         help="CLI command (default: search, reads JSON from stdin or --json/--file).",
     )
     parser.add_argument("--json", dest="json_str", help="Inline JSON payload.")
-    parser.add_argument("--file", dest="file_path", help="Path to JSON payload file.")
+    parser.add_argument("--file", dest="file_path", help="Path to JSON payload or item text file.")
+    parser.add_argument("--stat", dest="stat_query", help="For 'lookup': stat keyword (EN or TW).")
+    parser.add_argument("--item", dest="item_query", help="For 'lookup': item base/unique keyword.")
+    parser.add_argument("--domain", help="For 'lookup': filter stat domain (e.g. explicit, pseudo).")
+    parser.add_argument("--lang", default="auto", choices=("auto", "en", "tw", "both"), help="For 'lookup': catalog language.")
+    parser.add_argument("--limit", type=int, default=15, help="For 'lookup': max results per section.")
+    parser.add_argument("--refresh", action="store_true", help="For 'lookup'/'parse': refresh cached static catalogs.")
+    parser.add_argument("--text", help="For 'parse': raw PoE2 Ctrl+C item text.")
+    parser.add_argument("--base-type", dest="base_type", help="For 'parse': English baseType override.")
+    parser.add_argument("--category", help="For 'parse': category override.")
+    parser.add_argument("--league", help="For 'parse'/'status': league override.")
     parser.add_argument("--refresh-rates", action="store_true", help="For 'status': refresh poe.ninja rates.")
     parser.add_argument("--pretty", action="store_true", help="Pretty-print JSON output.")
     args = parser.parse_args(argv)
@@ -1645,10 +2337,46 @@ def main(argv: list[str] | None = None) -> int:
             payload = read_json_input(args.json_str, args.file_path) if (args.json_str or args.file_path) else {}
             if args.refresh_rates:
                 payload["refreshRates"] = True
+            if args.league:
+                payload["league"] = args.league
             out = get_tool_status(payload)
         elif args.command == "balance":
             payload = read_json_input(args.json_str, args.file_path)
             out = calculate_balance(payload)
+        elif args.command == "lookup":
+            payload = read_json_input(args.json_str, args.file_path) if (args.json_str or args.file_path) else {}
+            if args.stat_query:
+                payload["stat"] = args.stat_query
+            if args.item_query:
+                payload["item"] = args.item_query
+            if args.domain:
+                payload["domain"] = args.domain
+            if args.lang != "auto" or "lang" not in payload:
+                payload["lang"] = args.lang
+            if "limit" not in payload:
+                payload["limit"] = args.limit
+            if args.refresh:
+                payload["refresh"] = True
+            out = lookup_catalog(payload)
+        elif args.command == "parse":
+            if args.json_str:
+                payload = read_json_input(args.json_str, None)
+            else:
+                raw_item = args.text
+                if raw_item is None and args.file_path:
+                    raw_item = Path(args.file_path).read_text(encoding="utf-8")
+                if raw_item is None:
+                    raw_item = sys.stdin.read()
+                payload = {"text": raw_item}
+            if args.base_type:
+                payload["baseType"] = args.base_type
+            if args.category:
+                payload["category"] = args.category
+            if args.league:
+                payload["league"] = args.league
+            if args.refresh:
+                payload["refresh"] = True
+            out = parse_clipboard_item(payload)
         else:
             payload = read_json_input(args.json_str, args.file_path)
             out = run_trade_search(payload)

@@ -9,62 +9,61 @@ description: >-
 
 # PoE2 Trade & Gear Balancing Skill
 
-Use the bundled cross-platform Python CLI [poe2_trade.py](./scripts/poe2_trade.py) (stdlib only, works on Linux/macOS/Windows) for PoE2 1.0.0 gear balancing and trade queries.
+Use the bundled cross-platform Python CLI [poe2_trade.py](./scripts/poe2_trade.py) (stdlib only, Linux/macOS/Windows) for PoE2 1.0.0 valuation, gear balancing, and trade queries.
 
 ## Core Rules (Rate-Limit & Anti-Ban Safety)
 
-1. **Calculate locally first (`balance`, 0 requests)**: Always run `balance` before searching to determine exact resistance deficits, optimal rune allocation, life/attribute deltas, and 20% catalyst thresholds.
-2. **Default to offline link generation (`mode: "links"`, 0 requests)**: Generate prefilled official PoE2 trade URLs unless live listing prices or stock actually need verification.
-3. **Keep `mode: "live"` small and cached**:
-   - Hard cap: **max 3 searches per call**, max 10 fetched listings per search (1 `fetch` request per search).
-   - Shared cross-repo rate-limit state and disk cache live in `~/.cache/poe2-trade/` (Windows: `%LOCALAPPDATA%\poe2-trade\cache`, override via `POE2_TRADE_CACHE_DIR`).
-   - **Never** bypass cooldowns or retry aggressively on `429`/`403`. When rate-limited or inaccessible, the script automatically returns prefilled official URLs with `listingsChecked: false`; present those links and mark stock/prices as unverified.
-4. **Broad-query + local filter**: Prefer 1 slightly broader live search (up to 10 items) and filter combinations locally rather than issuing many narrow searches.
-5. **Cross-currency ranking**: When listings span Divine / Chaos / Exalted, use the `currencyRates` / `chaosEquivalent` returned from cached poe.ninja league rates and cite the rate & timestamp.
+1. **Calculate locally first (`balance`, 0 requests)**: Always run `balance` before gear-upgrade searches to compute exact resistance deficits, optimal rune splits, life/attribute deltas, and 20% catalyst thresholds.
+2. **Resolve unknown mods/bases locally (`lookup` / `parse`, 0 search quota)**: Never guess official stat IDs or English base names. Use `lookup` (72h cached EN + TW official catalogs) or `parse` (parses `Ctrl+C` item text into stat IDs + 3-tier queries).
+3. **Default to offline link generation (`mode: "links"`, 0 requests)**: Only switch to `mode: "live"` when actual prices or stock need verification.
+4. **Keep `mode: "live"` small, tiered, and cached**:
+   - Hard cap: **max 3 searches per call**, max 10 fetched items per search (1 `fetch` call per search).
+   - **Never use `weight` statGroups in `mode: "live"`**: unauthenticated GGG trade2 API rejects `weight` groups with HTTP 400 (`Query is too complex`). Use `weight` only in `mode: "links"` (for logged-in web use), and use **3 tiered `and` searches** in `mode: "live"`.
+   - Shared cross-repo rate-limit state & disk cache live in `~/.cache/poe2-trade/` (Windows: `%LOCALAPPDATA%\poe2-trade\cache`, override via `POE2_TRADE_CACHE_DIR`).
+   - **Never** retry aggressively on `429`/`403`. On rate limit or block, the tool immediately degrades to prefilled official URLs with `listingsChecked: false`; share those links and mark stock/prices unverified.
+
+## Valuation SOP (Fast & Accurate Price Checking)
+
+1. **Identify exact item & stat IDs**:
+   - If the user pastes `Ctrl+C` text (EN or TW): run `parse` to map mods to official stat IDs and generate a 3-tier query ladder automatically.
+   - If evaluating a screenshot or unknown mod/base (EN or TW): run `lookup --stat "..." --item "..."` to get exact official IDs & English base names (0 search quota).
+2. **Avoid over-filtering traps**:
+   - Do **not** lock `ilvl` on already-corrupted items (like `Prospero's Coin` or corrupted jewels/uniques) unless `ilvl` affects sockets/implicit value.
+   - Do **not** lock exact max rolls on a single search (produces false `0/0` results).
+3. **Run a 3-tier `and` ladder in 1 live call** (Loose `-20%` / Mid `-10%` / Tight near-exact):
+   - Use `priceSummary` (`min/p25/median/p75` in Chaos & Divine) and each listing's `ageHours` (`freshCount24h` vs `staleCount72h`) to separate active market prices from stale/overpriced outliers.
+   - Always cite league, timestamp, exchange rate (`currencyRates`), and distinguish **listing range** from **sold price**.
 
 ## Common Commands
 
-Resolve the script path relative to this `SKILL.md` (`<skill-dir>/scripts/poe2_trade.py`).
+Resolve `<script>` as `<skill-dir>/scripts/poe2_trade.py`.
 
-### 1. Local Gear Balancing (0 HTTP requests)
 ```bash
-python3 <skill-dir>/scripts/poe2_trade.py balance --pretty --json '{
-  "current": {"fire": 86, "cold": 17, "lightning": 24, "chaos": 29, "life": 2745, "dex": 169},
-  "remove": [{"name": "Old Ring", "fire": 33, "life": 122}, {"name": "Old Belt", "fire": 34, "lightning": 26}],
-  "add": [{"name": "New Belt", "fire": 58, "lightning": 46, "chaos": 19}],
-  "runeSlots": 2,
-  "runeValue": 18
+# 1. Lookup unknown stat IDs or item bases (EN or TW, 72h cached)
+python3 <script> lookup --stat "幽影" --item "prospero" --pretty
+
+# 2. Parse PoE2 Ctrl+C item text into stat IDs + 3-tier price-check queries
+python3 <script> parse --base-type "Prospero's Coin" --pretty --file item.txt
+
+# 3. Local gear balancing (0 HTTP requests)
+python3 <script> balance --pretty --json '{
+  "current": {"fire": 86, "cold": 17, "lightning": 24, "chaos": 29, "life": 2745},
+  "remove": [{"fire": 33, "life": 122}, {"fire": 34, "lightning": 26}],
+  "add": [{"fire": 58, "lightning": 46, "chaos": 19}],
+  "runeSlots": 2, "runeValue": 18
 }'
-```
 
-### 2. Offline Prefilled Trade Links (default `mode: "links"`, 0 HTTP requests)
-```bash
-python3 <skill-dir>/scripts/poe2_trade.py --pretty --json '{
+# 4. Trade search (default mode="links" [0 req]; add "mode":"live" for up to 3 searches)
+python3 <script> --pretty --json '{
   "league": "Conquerors of Wraeclast",
-  "searches": [{
-    "label": "Attack ring with catalystable chaos res",
-    "category": "ring",
-    "rarity": "rare",
-    "corrupted": false,
-    "stats": [
-      {"stat": "cold_resistance", "min": 40},
-      {"stat": "lightning_resistance", "min": 13},
-      {"stat": "chaos_resistance", "min": 23},
-      {"stat": "life", "min": 70}
-    ],
-    "statGroups": [{"preset": "phys_or_cold_attack_flat"}]
-  }]
+  "searches": [{"label": "2-charm belt", "category": "belt", "rarity": "rare",
+    "stats": [{"stat": "charm_slots", "min": 2}, {"stat": "elemental_resistance", "min": 90}]}]
 }'
+
+# 5. Check rate-limit budget, cached catalogs, and currency rates (0 GGG requests)
+python3 <script> status --pretty
 ```
 
-### 3. Controlled Live Listing Check (`mode: "live"`, max 3 searches)
-Add `"mode": "live", "fetchLimit": 8` to the same JSON payload. Identical queries hit the 10-minute local cache (0 extra GGG requests).
+## Full Schema & Stat Aliases
 
-### 4. Inspect Rate-Limit Budget & Cached Rates (0 GGG requests)
-```bash
-python3 <skill-dir>/scripts/poe2_trade.py status --pretty
-```
-
-## Detailed Filter Schema & Stat Aliases
-
-Read [filters-and-stats.md](./references/filters-and-stats.md) when you need the full list of category aliases, stat aliases, `statGroups` (`count`/`weight`/`not`/`if`/presets), `includeVariants` (`explicit` + `fractured` + `desecrated`), `ilvl`, `requirements`, `equipment`, or optional `--mcp` server flags.
+Read [filters-and-stats.md](./references/filters-and-stats.md) for all built-in aliases, filter blocks (`ilvl`, `requirements`, `equipment`, `statGroups`, `includeVariants`), and optional `--mcp` flags.

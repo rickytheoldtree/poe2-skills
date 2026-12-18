@@ -42,13 +42,19 @@ Windows 下若未开启开发者模式导致无法建软链，`install.py` 会�
 ### 方式二：直接调用 CLI（零配置）
 
 ```bash
+# 查官方词缀 ID / 英文底材名（支持中英文，72 小时本地缓存，0 搜索配额）
+python3 skills/poe2-trade/scripts/poe2_trade.py lookup --stat "幽影" --item "prospero" --pretty
+
+# 解析游戏 Ctrl+C 复制的物品文本，直接生成 3 档估价查询
+python3 skills/poe2-trade/scripts/poe2_trade.py parse --pretty --file item.txt
+
 # 本地抗性/血量/符文配平（0 请求）
 python3 skills/poe2-trade/scripts/poe2_trade.py balance --pretty --json '{...}'
 
-# 生成官方预填交易链接（默认 links 模式，0 请求）
+# 生成官方预填交易链接（默认 links 模式，0 请求；live 模式附带 ageHours 与 priceSummary）
 python3 skills/poe2-trade/scripts/poe2_trade.py --pretty --json '{"searches":[...]}'
 
-# 查看本地限流配额与缓存汇率（0 GGG 请求）
+# 查看本地限流配额、静态字典缓存与汇率（0 GGG 请求）
 python3 skills/poe2-trade/scripts/poe2_trade.py status --pretty
 ```
 
