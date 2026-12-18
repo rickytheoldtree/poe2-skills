@@ -460,8 +460,37 @@ class ValuationEnhancementTests(unittest.TestCase):
                     )
                     m_open.assert_not_called()
                     self.assertFalse(out["listingsChecked"])
+                    self.assertTrue(out["searches"][0].get("requiresBrowserLogin"))
                     self.assertIn("weight", out["searches"][0]["error"])
                     self.assertIn("https://pathofexile2.com/trade/search/poe2/", out["searches"][0]["url"])
+
+    def test_links_mode_encodes_weight_group_with_default_weight(self):
+        out = pt.run_trade_search(
+            {
+                "mode": "links",
+                "searches": [
+                    {
+                        "label": "cold+light weight",
+                        "category": "ring",
+                        "statGroups": [
+                            {
+                                "type": "weight",
+                                "min": 75,
+                                "filters": [
+                                    {"stat": "cold_resistance"},
+                                    {"stat": "lightning_resistance", "weight": 2},
+                                ],
+                            }
+                        ],
+                    }
+                ],
+            }
+        )
+        q = decode_url_query(out["searches"][0]["url"])
+        self.assertEqual(q["stats"][0]["type"], "weight")
+        self.assertEqual(q["stats"][0]["value"], {"min": 75})
+        self.assertEqual(q["stats"][0]["filters"][0]["value"], {"weight": 1})
+        self.assertEqual(q["stats"][0]["filters"][1]["value"], {"weight": 2})
 
 
 if __name__ == "__main__":

@@ -16,9 +16,10 @@ Use the bundled cross-platform Python CLI [poe2_trade.py](./scripts/poe2_trade.p
 1. **Calculate locally first (`balance`, 0 requests)**: Always run `balance` before gear-upgrade searches to compute exact resistance deficits, optimal rune splits, life/attribute deltas, and 20% catalyst thresholds.
 2. **Resolve unknown mods/bases locally (`lookup` / `parse`, 0 search quota)**: Never guess official stat IDs or English base names. Use `lookup` (72h cached EN + TW official catalogs) or `parse` (parses `Ctrl+C` item text into stat IDs + 3-tier queries).
 3. **Default to offline link generation (`mode: "links"`, 0 requests)**: Only switch to `mode: "live"` when actual prices or stock need verification.
-4. **Keep `mode: "live"` small, tiered, and cached**:
-   - Hard cap: **max 3 searches per call**, max 10 fetched items per search (1 `fetch` call per search).
-   - **Never use `weight` statGroups in `mode: "live"`**: unauthenticated GGG trade2 API rejects `weight` groups with HTTP 400 (`Query is too complex`). Use `weight` only in `mode: "links"` (for logged-in web use), and use **3 tiered `and` searches** in `mode: "live"`.
+4. **Strictly anonymous & rate-limit safe (NO `POESESSID` / login cookies)**:
+   - Never ask the user for `POESESSID` or browser session cookies. All live requests stay anonymous.
+   - Hard cap in `mode: "live"`: **max 3 searches per call**, max 10 fetched items per search (1 `fetch` call per search).
+   - **How to handle `weight` (weighted sum) queries**: unauthenticated GGG trade2 live API rejects `weight` groups (`Query is too complex`). For PoB DPS weights, partial resistance/attribute sums (e.g. Cold+Lightning without Fire), or complementary damage totals, generate a **`mode: "links"` (0-request) prefilled official URL** containing the full `weight` group so the user can open it directly in their own logged-in browser. For `mode: "live"`, use **2–3 tiered `and` searches** instead.
    - Shared cross-repo rate-limit state & disk cache live in `~/.cache/poe2-trade/` (Windows: `%LOCALAPPDATA%\poe2-trade\cache`, override via `POE2_TRADE_CACHE_DIR`).
    - **Never** retry aggressively on `429`/`403`. On rate limit or block, the tool immediately degrades to prefilled official URLs with `listingsChecked: false`; share those links and mark stock/prices unverified.
 

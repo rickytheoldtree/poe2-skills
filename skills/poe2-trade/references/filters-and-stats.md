@@ -54,7 +54,7 @@ Per-search fields:
 - `statGroups`: array of official groups (`type`: `and | count | weight | not | if`, `min?`, `max?`, `filters`) or presets:
   - `{"preset": "any_attack_flat"}` — at least 1 of Phys/Cold/Fire/Lightning attack flat across explicit/fractured/desecrated
   - `{"preset": "phys_or_cold_attack_flat"}` — at least 1 of Phys/Cold attack flat across explicit/fractured/desecrated
-  - **Note on `weight` groups**: unauthenticated GGG trade2 live API rejects `weight` groups with HTTP 400 (`Query is too complex`). Use `weight` only in `mode: "links"` (for logged-in web opening); in `mode: "live"`, use 2–3 tiered `and` searches instead.
+  - **Note on `weight` groups (anonymous-only compliance)**: this tool never uses `POESESSID` cookies. Unauthenticated GGG trade2 live API rejects `weight` groups (`Query is too complex`), so use `weight` with **`mode: "links"` (0 requests)** and open the generated URL in your own logged-in browser (filter items in a `weight` group default to `weight: 1` if omitted). For `mode: "live"`, use 2–3 tiered `and` searches instead.
 
 ## Built-In Aliases
 

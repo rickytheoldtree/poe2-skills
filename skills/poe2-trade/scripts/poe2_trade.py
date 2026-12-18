@@ -369,9 +369,11 @@ def build_trade_query(search: dict[str, Any]) -> dict[str, Any]:
             if not isinstance(g_raw_filters, list) or not g_raw_filters:
                 raise ValueError("statGroup.filters must be a non-empty array.")
             g_filters = []
-            allow_empty = g_type in ("count", "not")
+            allow_empty = g_type in ("count", "not", "weight")
             for f_entry in g_raw_filters:
                 sid, val, include_variants = build_stat_filter_entry(f_entry, allow_empty_range=allow_empty)
+                if g_type == "weight" and "weight" not in val:
+                    val = dict(val, weight=1)
                 ids = expand_stat_variants(sid) if include_variants else [sid]
                 for target_id in ids:
                     filt: dict[str, Any] = {"id": target_id}
@@ -1133,9 +1135,11 @@ def run_trade_search(arguments: dict[str, Any]) -> dict[str, Any]:
                     "url": offline_url,
                     "listingsChecked": False,
                     "cached": False,
+                    "requiresBrowserLogin": True,
                     "error": (
-                        "Unauthenticated GGG trade2 live API rejects 'weight' stat groups ('Query is too complex'). "
-                        "Use the prefilled official URL while logged in, or replace 'weight' with 2-3 tiered 'and' searches in live mode."
+                        "Anonymous GGG trade2 live API rejects 'weight' stat groups ('Query is too complex'). "
+                        "This tool stays strictly anonymous (no POESESSID): open the prefilled official URL in your "
+                        "logged-in browser, or use 2-3 tiered 'and' searches in live mode."
                     ),
                 }
             )
